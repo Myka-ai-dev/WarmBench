@@ -143,13 +143,16 @@ class BenchmarkEngine:
         # The streaming section is wrapped in try/finally so the response
         # is closed deterministically on every exit path: successful
         # completion, cooperative-cancellation break, KeyboardInterrupt,
-        # RequestException mid-stream, and any other uncaught exception.
+        # RequestException mid-stream, HTTP status errors, and any other
+        # uncaught exception.
         try:
-            response.raise_for_status()
-
             first_token_received = False
 
             try:
+                # Raise status errors inside the inner try so the finally
+                # below closes the response before the outer RequestException
+                # handler records the error result.
+                response.raise_for_status()
                 for line in response.iter_lines():
                     # Check the cancellation flag on every streamed line so a
                     # competing workload detected mid-stream interrupts the run.

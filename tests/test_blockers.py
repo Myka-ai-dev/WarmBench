@@ -38,15 +38,18 @@ class FakeResponse:
     """Fake streaming HTTP response with optional close tracking."""
 
     def __init__(self, lines, chunk_delay=0.15, raise_keyboard_interrupt_after=None,
-                 raise_request_exception_after=None):
+                 raise_request_exception_after=None, status_code=None):
         self._lines = lines
         self._chunk_delay = chunk_delay
         self._raise_after = raise_keyboard_interrupt_after
         self._raise_request_after = raise_request_exception_after
+        self.status_code = status_code
         self.closed = False
 
     def raise_for_status(self):
-        pass
+        if self.status_code is not None and self.status_code >= 400:
+            kind = "Client Error" if self.status_code < 500 else "Server Error"
+            raise requests.exceptions.HTTPError(f"{self.status_code} {kind}")
 
     def close(self):
         self.closed = True
@@ -630,3 +633,110 @@ def test_response_closed_on_request_exception_path(monkeypatch):
     assert result.error is not None
     assert "simulated mid-stream failure" in result.error
     assert created and created[0].closed
+
+
+def test_response_closed_on_http_401_path(monkeypatch):
+    """HTTP status cleanup regression: a 401 response must have its connection
+    closed by the try/finally even though raise_for_status raises HTTPError,
+    and the outer RequestException handler must still record one error result."""
+    import warmbench.engine as engine_module
+
+    lines = [
+        _content_chunk("Hello"),
+        b'data: [DONE]',
+    ]
+
+    created = []
+
+    def fake_post(*args, **kwargs):
+        response = FakeResponse(lines, chunk_delay=0.0, status_code=401)
+        created.append(response)
+        return response
+
+    monkeypatch.setattr(engine_module.requests, "post", fake_post)
+
+    engine = BenchmarkEngine(
+        endpoint="http://localhost:8080/v1/chat/completions",
+        model="test-model",
+    )
+    result = engine.run_benchmark(label="http-401", prompt="Say something")
+
+    assert result.error is not None
+    assert "401" in result.error
+    assert created and created[0].closed
+    assert len(engine.get_results()) == 1
+
+
+def test_response_closed_on_http_503_path(monkeypatch):
+    """HTTP status cleanup regression: a 503 response must have its connection
+    closed by the try/finally even though raise_for_status raises HTTPError."""
+    import warmbench.engine as engine_module
+
+    lines = [
+        _content_chunk("Hello"),
+        b'data: [DONE]',
+    ]
+
+    created = []
+
+    def fake_post(*args, **kwargs):
+        response = FakeResponse(lines, chunk_delay=0.0, status_code=503)
+        created.append(response)
+        return response
+
+    monkeypatch.setattr(engine_module.requests, "post", fake_post)
+
+    engine = BenchmarkEngine(
+        endpoint="http://localhost:8080/v1/chat/completions",
+        model="test-model",
+    )
+    result = engine.run_benchmark(label="http-503", prompt="Say something")
+
+    assert result.error is not None
+    assert "503" in result.error
+    assert created and created[0].closed
+
+
+def test_response_closed_on_http_error_without_close_attr(monkeypatch):
+    """HTTP status cleanup regression: a response object lacking a close
+    attribute must not raise AttributeError — the getattr fallback in the
+    finally block handles it, and the error result is still recorded."""
+    import warmbench.engine as engine_module
+
+    lines = [
+        _content_chunk("Hello"),
+        b'data: [DONE]',
+    ]
+
+    created = []
+
+    class ResponseWithoutClose:
+        """Response that raises HTTPError but has no close() method."""
+
+        def __init__(self, lines):
+            self._lines = lines
+            self.status_code = 503
+
+        def raise_for_status(self):
+            raise requests.exceptions.HTTPError("503 Server Error")
+
+        def iter_lines(self):
+            for line in self._lines:
+                yield line
+
+    def fake_post(*args, **kwargs):
+        response = ResponseWithoutClose(lines)
+        created.append(response)
+        return response
+
+    monkeypatch.setattr(engine_module.requests, "post", fake_post)
+
+    engine = BenchmarkEngine(
+        endpoint="http://localhost:8080/v1/chat/completions",
+        model="test-model",
+    )
+    result = engine.run_benchmark(label="no-close-attr", prompt="Say something")
+
+    assert result.error is not None
+    assert "503" in result.error
+    assert len(engine.get_results()) == 1
