@@ -1,0 +1,202 @@
+# Benchmark your local LLM while keeping your AI assistant responsive.
+
+WarmBench measures inference performance on shared hardware without disrupting production workloads. It monitors system resources, detects competing work, and automatically pauses when headroom drops.
+
+## Why WarmBench exists
+
+When you run a local LLM alongside other AI workloads, benchmarking can interfere with production traffic. WarmBench solves this by:
+
+- **Resource awareness**: Monitoring RAM and GPU memory/utilization before and during benchmarks
+- **Automatic backoff**: Pausing when competing workloads appear or headroom drops below thresholds
+- **Safe interruption**: Preserving partial results when benchmarks must stop
+- **OpenAI-compatible**: Works with any endpoint that speaks the OpenAI chat completions API
+
+## Features
+
+- System RAM availability checks (Windows and Linux)
+- NVIDIA GPU memory and utilization monitoring
+- Configurable resource thresholds
+- Optional external workload/idle-state detection
+- Preflight resource checks
+- Automatic backoff when competing workloads appear
+- Safe interruption and partial result preservation
+- OpenAI-compatible inference endpoints
+- Time to first token, tokens per second, request latency
+- Baseline performance comparisons
+- JSON and CSV result exports
+- Dry-run mode
+
+## Installation
+
+```bash
+pip install warmbench
+```
+
+Or install from source:
+
+```bash
+git clone https://github.com/myka-ai-dev/WarmBench.git
+cd WarmBench
+pip install -e .
+```
+
+## Quick start
+
+```bash
+# Basic benchmark against a local endpoint
+warmbench benchmark --endpoint http://localhost:8080/v1/chat/completions --model my-model
+
+# With resource thresholds
+warmbench benchmark --endpoint http://localhost:8080/v1/chat/completions --model my-model --min-ram-gb 2.0 --min-vram-mb 1000
+
+# Dry run to test configuration
+warmbench benchmark --endpoint http://localhost:8080/v1/chat/completions --model my-model --dry-run
+
+# Export results
+warmbench benchmark --endpoint http://localhost:8080/v1/chat/completions --model my-model --output results.json
+```
+
+## CLI examples
+
+### Basic benchmark
+
+```bash
+warmbench benchmark \
+  --endpoint http://localhost:8080/v1/chat/completions \
+  --model llama-3-8b \
+  --max-tokens 120 \
+  --temperature 0
+```
+
+### With resource monitoring
+
+```bash
+warmbench benchmark \
+  --endpoint http://localhost:8080/v1/chat/completions \
+  --model qwen-3-4b \
+  --min-ram-gb 3.0 \
+  --min-vram-mb 2000 \
+  --monitor-interval 0.5 \
+  --output benchmark-results.json
+```
+
+### Dry run
+
+```bash
+warmbench benchmark \
+  --endpoint http://localhost:8080/v1/chat/completions \
+  --model my-model \
+  --dry-run
+```
+
+This shows what would be benchmarked without actually running inference.
+
+### Compare baselines
+
+```bash
+warmbench compare \
+  --baseline baseline-results.json \
+  --current current-results.json
+```
+
+## Configuration
+
+WarmBench uses command-line arguments for configuration. Key parameters:
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `--endpoint` | required | OpenAI-compatible chat completions endpoint |
+| `--model` | required | Model identifier |
+| `--min-ram-gb` | 2.0 | Minimum RAM available (GB) before running |
+| `--min-vram-mb` | 1000 | Minimum GPU memory available (MB) |
+| `--max-tokens` | 120 | Maximum tokens to generate per request |
+| `--temperature` | 0.0 | Sampling temperature |
+| `--monitor-interval` | 0.6 | Seconds between resource checks |
+| `--output` | stdout | Output file for results (JSON or CSV) |
+| `--dry-run` | false | Show configuration without running |
+
+## How resource monitoring works
+
+WarmBench runs a background monitor thread that:
+
+1. **Checks system RAM** using platform-specific APIs (Windows: `GlobalMemoryStatusEx`, Linux: `/proc/meminfo`)
+2. **Queries GPU status** via `nvidia-smi` for memory free and utilization percentage
+3. **Detects competing workloads** by monitoring utilization spikes or external idle-state files
+4. **Pauses execution** when resources drop below thresholds or competing work is detected
+5. **Preserves partial results** when interruption occurs
+
+The monitor samples every N seconds (configurable via `--monitor-interval`) and maintains a time-series of resource usage.
+
+### Workload attribution
+
+WarmBench distinguishes its own benchmark GPU usage from competing workloads by:
+
+- **Baseline comparison**: Recording GPU utilization before benchmark starts
+- **Delta detection**: Identifying utilization increases beyond the benchmark's expected contribution
+- **External signals**: Optionally checking idle-state files (e.g., gateway status JSON) to detect active competing work
+
+**Limitations**: Without explicit workload attribution, WarmBench cannot perfectly distinguish sources. It uses conservative thresholds and aborts when utilization rises unexpectedly.
+
+## Platform support
+
+### Windows
+
+- ✅ System RAM monitoring via `GlobalMemoryStatusEx`
+- ✅ GPU monitoring via `nvidia-smi`
+- ✅ OpenAI-compatible endpoints
+
+### Linux
+
+- ✅ System RAM monitoring via `/proc/meminfo`
+- ✅ GPU monitoring via `nvidia-smi`
+- ✅ OpenAI-compatible endpoints
+
+### macOS
+
+- ❌ GPU monitoring not supported (no `nvidia-smi`)
+- ✅ System RAM monitoring via `sysctl`
+- ✅ OpenAI-compatible endpoints
+
+**Note**: macOS support is experimental. GPU monitoring requires NVIDIA drivers, which are not available on macOS.
+
+## Known limitations
+
+- **GPU monitoring requires NVIDIA drivers**: WarmBench cannot monitor GPU resources without `nvidia-smi` installed
+- **Workload attribution is heuristic**: Without explicit signals, WarmBench uses conservative thresholds and may abort unnecessarily
+- **External idle-state detection is optional**: You must configure an idle-state file if your infrastructure provides one
+- **Single endpoint only**: WarmBench benchmarks one endpoint at a time (no parallel endpoint comparison)
+- **No model loading control**: WarmBench does not load/unload models; it assumes the endpoint is already serving
+
+## Roadmap
+
+### v0.2.0 (planned)
+
+- Multi-endpoint comparison
+- Model loading/unloading integration
+- Prometheus/Grafana export
+- Historical benchmark database
+- Automated scheduling (cron-like)
+- Notification integration (email, Slack, etc.)
+
+### v0.3.0 (future)
+
+- Distributed benchmarking across multiple machines
+- ML-based workload attribution
+- Real-time dashboard
+- Benchmark result caching and comparison
+
+## Origins
+
+WarmBench was extracted from the development of a privately hosted, always-on personal AI assistant called Myka, where benchmarking inference performance needed to coexist with everyday workloads. The tool emerged from the practical need to measure model performance without disrupting production traffic.
+
+## License
+
+MIT License. See [LICENSE](LICENSE) for details.
+
+## Contributing
+
+Contributions welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) first.
+
+## Support
+
+For issues and questions, please use [GitHub Issues](https://github.com/myka-ai-dev/WarmBench/issues).
