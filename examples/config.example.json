@@ -1,0 +1,12 @@
+{
+  "endpoint": "http://localhost:8080/v1/chat/completions",
+  "model": "my-local-model",
+  "api_key": null,
+  "max_tokens": 120,
+  "temperature": 0.0,
+  "min_ram_gb": 2.0,
+  "min_vram_mb": 1000.0,
+  "monitor_interval": 0.6,
+  "idle_state_file": null,
+  "output": "results.json"
+}

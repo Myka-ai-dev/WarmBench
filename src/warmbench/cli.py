@@ -2,8 +2,13 @@
 
 import argparse
 import sys
+import time
 from warmbench.monitor import ResourceMonitor
 from warmbench.engine import BenchmarkEngine
+
+# Retry policy for benchmark requests: exponential backoff
+MAX_RETRIES = 3
+BACKOFF_BASE_SECONDS = 2.0
 
 
 def create_parser():
@@ -12,9 +17,9 @@ def create_parser():
         prog='warmbench',
         description='Benchmark your local LLM while keeping your AI assistant responsive'
     )
-    
+
     subparsers = parser.add_subparsers(dest='command', help='Command to run')
-    
+
     # Benchmark command
     benchmark_parser = subparsers.add_parser('benchmark', help='Run a benchmark')
     benchmark_parser.add_argument('--endpoint', required=True, help='OpenAI-compatible endpoint URL')
@@ -24,17 +29,26 @@ def create_parser():
     benchmark_parser.add_argument('--temperature', type=float, default=0.0, help='Sampling temperature')
     benchmark_parser.add_argument('--min-ram-gb', type=float, default=2.0, help='Minimum RAM available (GB)')
     benchmark_parser.add_argument('--min-vram-mb', type=float, default=1000.0, help='Minimum GPU memory available (MB)')
-    benchmark_parser.add_argument('--monitor-interval', type=float, default=0.6, help='Seconds between resource checks')
+    benchmark_parser.add_argument('--monitor-interval', type=float, default=0.6, help='Seconds between resource samples during background monitoring')
     benchmark_parser.add_argument('--idle-state-file', help='Path to external idle-state JSON file')
     benchmark_parser.add_argument('--output', help='Output file for results (JSON or CSV)')
     benchmark_parser.add_argument('--dry-run', action='store_true', help='Show configuration without running')
-    
+
     # Compare command
     compare_parser = subparsers.add_parser('compare', help='Compare baseline and current results')
     compare_parser.add_argument('--baseline', required=True, help='Path to baseline results JSON')
     compare_parser.add_argument('--current', required=True, help='Path to current results JSON')
-    
+
     return parser
+
+
+def export_results(engine, output_path):
+    """Export engine results to the requested file format."""
+    if output_path.endswith('.csv'):
+        engine.export_csv(output_path)
+    else:
+        engine.export_json(output_path)
+    print(f"✓ Results exported to {output_path}")
 
 
 def cmd_benchmark(args):
@@ -52,7 +66,7 @@ def cmd_benchmark(args):
         print(f"Output: {args.output or 'stdout'}")
         print("\n=== DRY RUN COMPLETE ===")
         return
-    
+
     # Initialize monitor and engine
     monitor = ResourceMonitor(idle_state_file=args.idle_state_file)
     engine = BenchmarkEngine(
@@ -60,81 +74,142 @@ def cmd_benchmark(args):
         model=args.model,
         api_key=args.api_key
     )
-    
+
     # Preflight check
     print("=== PREFLIGHT RESOURCE CHECK ===")
     snapshot = monitor.take_snapshot()
-    print(f"RAM available: {snapshot.ram_available_gb:.2f} GB")
+    if snapshot.ram_available_gb is not None:
+        print(f"RAM available: {snapshot.ram_available_gb:.2f} GB")
+    else:
+        print("RAM monitoring: unavailable")
     if snapshot.gpu_vram_free_mb is not None:
         print(f"GPU VRAM free: {snapshot.gpu_vram_free_mb:.0f} MB")
         print(f"GPU utilization: {snapshot.gpu_utilization_pct:.0f}%")
     else:
         print("GPU monitoring: not available (nvidia-smi not found)")
-    
+
     if not monitor.has_sufficient_resources(snapshot, args.min_ram_gb, args.min_vram_mb):
         print("\n❌ Insufficient resources. Aborting benchmark.")
         sys.exit(1)
-    
+
     print("✓ Resource check passed\n")
-    
-    # Run benchmark
-    print("=== RUNNING BENCHMARK ===")
-    result = engine.run_benchmark(
-        label="warmbench-test",
-        prompt="Write one sentence about efficient computing.",
-        max_tokens=args.max_tokens,
-        temperature=args.temperature
-    )
-    
-    if result.error:
-        print(f"❌ Benchmark failed: {result.error}")
+
+    # Record GPU baseline for attribution before benchmarking starts
+    baseline = monitor.record_gpu_baseline()
+    if baseline is not None and baseline.gpu_utilization_pct is not None:
+        print(f"GPU baseline recorded: {baseline.gpu_utilization_pct:.0f}% utilization\n")
+
+    # Start continuous background monitoring at the requested interval
+    try:
+        monitor.start_background_monitoring(args.monitor_interval)
+    except ValueError as e:
+        print(f"❌ Invalid monitor interval: {e}")
         sys.exit(1)
-    
+
+    print("=== RUNNING BENCHMARK ===")
+    result = None
+    interrupted = False
+
+    try:
+        # Run the benchmark with automatic backoff and retries on failure
+        for attempt in range(1, MAX_RETRIES + 1):
+            result = engine.run_benchmark(
+                label="warmbench-test",
+                prompt="Write one sentence about efficient computing.",
+                max_tokens=args.max_tokens,
+                temperature=args.temperature
+            )
+
+            if result.error is None:
+                break
+
+            if attempt < MAX_RETRIES:
+                delay = BACKOFF_BASE_SECONDS ** attempt
+                print(f"❌ Attempt {attempt} failed: {result.error}")
+                print(f"  Retrying in {delay:.1f}s (automatic backoff)...")
+                time.sleep(delay)
+            else:
+                print(f"❌ Benchmark failed after {MAX_RETRIES} attempts: {result.error}")
+    except KeyboardInterrupt:
+        interrupted = True
+        print("\n⚠ Interrupted by user (KeyboardInterrupt). Preserving partial results.")
+
+    finally:
+        monitor.stop_background_monitoring()
+
+    samples = monitor.get_samples()
+    print(f"Collected {len(samples)} resource samples during the run "
+          f"(interval: {args.monitor_interval}s)")
+
+    # GPU attribution: compare current GPU status against the recorded baseline
+    current_snapshot = monitor.take_snapshot()
+    delta = monitor.detect_gpu_delta(current_snapshot)
+    if delta is not None:
+        print(f"GPU attribution: utilization delta {delta['utilization_delta_pct']:+.0f}% "
+              f"vs baseline")
+        if monitor.has_unexpected_gpu_increase(current_snapshot, threshold_pct=10.0):
+            print("⚠ Unexpected GPU utilization increase detected — "
+                  "competing workload may be affecting results.")
+    else:
+        print("GPU attribution: no baseline available (GPU monitoring not available)")
+
+    if interrupted:
+        # Preserve partial results even when interrupted
+        if args.output and engine.get_results():
+            export_results(engine, args.output)
+        sys.exit(130)
+
+    if result is None or result.error:
+        if args.output and engine.get_results():
+            export_results(engine, args.output)
+        sys.exit(1)
+
     print(f"Time to first token: {result.ttft_ms:.0f} ms")
     print(f"Total time: {result.total_ms:.0f} ms")
-    print(f"Completion tokens: {result.completion_tokens}")
-    print(f"Tokens/sec: {result.completion_tokens_per_sec:.1f}")
+    if result.completion_tokens is not None:
+        print(f"Completion tokens: {result.completion_tokens}")
+    else:
+        print("Completion tokens: not reported by server")
+    if result.completion_tokens_per_sec is not None:
+        print(f"Tokens/sec: {result.completion_tokens_per_sec:.1f}")
+    else:
+        print("Tokens/sec: unavailable")
     print(f"\nResponse: {result.response_text}\n")
-    
+
     # Export results if requested
     if args.output:
-        if args.output.endswith('.csv'):
-            engine.export_csv(args.output)
-            print(f"✓ Results exported to {args.output}")
-        else:
-            engine.export_json(args.output)
-            print(f"✓ Results exported to {args.output}")
+        export_results(engine, args.output)
 
 
 def cmd_compare(args):
     """Run compare command."""
     import json
-    
+
     try:
         with open(args.baseline, 'r') as f:
             baseline = json.load(f)
-        
+
         with open(args.current, 'r') as f:
             current = json.load(f)
-        
+
         print("=== BENCHMARK COMPARISON ===\n")
-        
+
         if len(baseline) != len(current):
             print("Warning: baseline and current have different number of results\n")
-        
+
         for i, (base, curr) in enumerate(zip(baseline, current)):
             print(f"Result {i+1}: {curr.get('label', 'unnamed')}")
-            
+
             if base.get('ttft_ms') and curr.get('ttft_ms'):
                 ttft_diff = curr['ttft_ms'] - base['ttft_ms']
                 print(f"  TTFT: {curr['ttft_ms']:.0f} ms ({ttft_diff:+.0f} ms from baseline)")
-            
+
             if base.get('completion_tokens_per_sec') and curr.get('completion_tokens_per_sec'):
                 speed_diff = curr['completion_tokens_per_sec'] - base['completion_tokens_per_sec']
                 print(f"  Tokens/sec: {curr['completion_tokens_per_sec']:.1f} ({speed_diff:+.1f} from baseline)")
-            
+
             print()
-    
+
     except (FileNotFoundError, json.JSONDecodeError) as e:
         print(f"❌ Error: {e}")
         sys.exit(1)
@@ -144,7 +219,7 @@ def main():
     """Main CLI entry point."""
     parser = create_parser()
     args = parser.parse_args()
-    
+
     if args.command == 'benchmark':
         cmd_benchmark(args)
     elif args.command == 'compare':

@@ -1,0 +1,26 @@
+[
+  {
+    "label": "warmbench-test",
+    "prompt": "Write one sentence about efficient computing.",
+    "max_tokens": 120,
+    "temperature": 0.0,
+    "ttft_ms": 245.5,
+    "total_ms": 892.3,
+    "completion_tokens": 28,
+    "completion_tokens_per_sec": 35.2,
+    "response_text": "Efficient computing maximizes performance while minimizing resource usage, enabling faster and more sustainable systems.",
+    "error": null
+  },
+  {
+    "label": "reasoning-test",
+    "prompt": "Explain why the sky appears blue during the day.",
+    "max_tokens": 150,
+    "temperature": 0.0,
+    "ttft_ms": 312.1,
+    "total_ms": 1245.7,
+    "completion_tokens": 45,
+    "completion_tokens_per_sec": 38.9,
+    "response_text": "The sky appears blue during the day because of a phenomenon called Rayleigh scattering, where short-wavelength blue light scatters more easily in the atmosphere than longer-wavelength red light, making the sky appear predominantly blue to our eyes.",
+    "error": null
+  }
+]

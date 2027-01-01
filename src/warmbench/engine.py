@@ -3,7 +3,7 @@
 import json
 import time
 import requests
-from typing import Optional, Dict, Any, List
+from typing import Optional, List
 from dataclasses import dataclass
 
 
@@ -24,7 +24,7 @@ class BenchmarkResult:
 
 class BenchmarkEngine:
     """Run benchmarks against OpenAI-compatible endpoints."""
-    
+
     def __init__(
         self,
         endpoint: str,
@@ -33,7 +33,7 @@ class BenchmarkEngine:
         timeout: float = 60.0
     ):
         """Initialize benchmark engine.
-        
+
         Args:
             endpoint: OpenAI-compatible chat completions endpoint
             model: Model identifier
@@ -45,7 +45,7 @@ class BenchmarkEngine:
         self.api_key = api_key
         self.timeout = timeout
         self.results = []
-    
+
     def run_benchmark(
         self,
         label: str,
@@ -55,14 +55,14 @@ class BenchmarkEngine:
         dry_run: bool = False
     ) -> BenchmarkResult:
         """Run a single benchmark request.
-        
+
         Args:
             label: Human-readable label for this benchmark
             prompt: The prompt to send
             max_tokens: Maximum tokens to generate
             temperature: Sampling temperature
             dry_run: If True, don't actually run the request
-            
+
         Returns:
             BenchmarkResult with timing and token information
         """
@@ -74,24 +74,26 @@ class BenchmarkEngine:
                 temperature=temperature,
                 response_text="[DRY RUN - no actual request made]"
             )
-        
+
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        
+
         payload = {
             "model": self.model,
             "messages": [{"role": "user", "content": prompt}],
             "max_tokens": max_tokens,
             "temperature": temperature,
-            "stream": True
+            "stream": True,
+            # Ask the server to report token usage in the final stream chunk
+            "stream_options": {"include_usage": True}
         }
-        
+
         start_time = time.time()
         ttft = None
         response_text = ""
-        completion_tokens = 0
-        
+        completion_tokens = None
+
         try:
             response = requests.post(
                 self.endpoint,
@@ -101,9 +103,9 @@ class BenchmarkEngine:
                 timeout=self.timeout
             )
             response.raise_for_status()
-            
+
             first_token_received = False
-            
+
             for line in response.iter_lines():
                 if line:
                     line_str = line.decode('utf-8')
@@ -111,29 +113,39 @@ class BenchmarkEngine:
                         data_str = line_str[6:]
                         if data_str.strip() == '[DONE]':
                             break
-                        
+
                         try:
                             chunk = json.loads(data_str)
-                            if 'choices' in chunk and chunk['choices']:
-                                choice = chunk['choices'][0]
-                                if 'delta' in choice and 'content' in choice['delta']:
-                                    content = choice['delta']['content']
-                                    if content:
-                                        if not first_token_received:
-                                            ttft = (time.time() - start_time) * 1000
-                                            first_token_received = True
-                                        response_text += content
-                                        completion_tokens += 1
                         except json.JSONDecodeError:
                             continue
-            
+
+                        # Token count comes from the server's usage field,
+                        # not from counting streamed chunks.
+                        usage = chunk.get('usage')
+                        if usage and usage.get('completion_tokens') is not None:
+                            completion_tokens = usage['completion_tokens']
+
+                        if 'choices' in chunk and chunk['choices']:
+                            choice = chunk['choices'][0]
+                            if 'delta' in choice and 'content' in choice['delta']:
+                                content = choice['delta']['content']
+                                if content:
+                                    if not first_token_received:
+                                        ttft = (time.time() - start_time) * 1000
+                                        first_token_received = True
+                                    response_text += content
+
             total_time = (time.time() - start_time) * 1000
-            
-            if completion_tokens > 0 and ttft is not None:
-                completion_tokens_per_sec = completion_tokens / ((total_time - ttft) / 1000)
+
+            if completion_tokens is not None and completion_tokens > 0 and ttft is not None:
+                elapsed_after_ttft = (total_time - ttft) / 1000
+                if elapsed_after_ttft > 0:
+                    completion_tokens_per_sec = completion_tokens / elapsed_after_ttft
+                else:
+                    completion_tokens_per_sec = None
             else:
                 completion_tokens_per_sec = None
-            
+
             result = BenchmarkResult(
                 label=label,
                 prompt=prompt,
@@ -145,10 +157,10 @@ class BenchmarkEngine:
                 completion_tokens_per_sec=completion_tokens_per_sec,
                 response_text=response_text
             )
-            
+
             self.results.append(result)
             return result
-            
+
         except requests.exceptions.RequestException as e:
             error_result = BenchmarkResult(
                 label=label,
@@ -159,18 +171,18 @@ class BenchmarkEngine:
             )
             self.results.append(error_result)
             return error_result
-    
+
     def get_results(self) -> List[BenchmarkResult]:
         """Get all benchmark results."""
         return self.results
-    
+
     def clear_results(self):
         """Clear all results."""
         self.results = []
-    
+
     def export_json(self, filepath: str):
         """Export results to JSON file.
-        
+
         Args:
             filepath: Path to write JSON file
         """
@@ -188,18 +200,18 @@ class BenchmarkEngine:
                 "response_text": result.response_text,
                 "error": result.error
             })
-        
+
         with open(filepath, 'w') as f:
             json.dump(results_data, f, indent=2)
-    
+
     def export_csv(self, filepath: str):
         """Export results to CSV file.
-        
+
         Args:
             filepath: Path to write CSV file
         """
         import csv
-        
+
         with open(filepath, 'w', newline='') as f:
             writer = csv.writer(f)
             writer.writerow([
@@ -207,7 +219,7 @@ class BenchmarkEngine:
                 'ttft_ms', 'total_ms', 'completion_tokens',
                 'completion_tokens_per_sec', 'response_text', 'error'
             ])
-            
+
             for result in self.results:
                 writer.writerow([
                     result.label,

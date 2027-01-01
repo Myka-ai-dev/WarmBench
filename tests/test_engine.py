@@ -1,7 +1,21 @@
 """Tests for WarmBench benchmark engine."""
 
+import json
 import pytest
 from warmbench.engine import BenchmarkEngine, BenchmarkResult
+
+
+class FakeStreamResponse:
+    """Minimal fake of a requests streaming response for testing."""
+
+    def __init__(self, lines):
+        self._lines = lines
+
+    def raise_for_status(self):
+        pass
+
+    def iter_lines(self):
+        return iter(self._lines)
 
 
 def test_benchmark_result_creation():
@@ -51,7 +65,7 @@ def test_benchmark_engine_with_api_key():
         api_key="***"
     )
     
-    assert engine.api_key == "test-key"
+    assert engine.api_key == "***"
 
 
 def test_dry_run_result():
@@ -122,3 +136,57 @@ def test_clear_results():
     
     engine.clear_results()
     assert len(engine.get_results()) == 0
+
+
+def test_token_count_from_server_usage_field(monkeypatch):
+    """Token count must come from the server usage field, not chunk counting."""
+    import warmbench.engine as engine_module
+
+    lines = [
+        b'data: {"choices": [{"delta": {"content": "Hello"}}]}',
+        b'data: {"choices": [{"delta": {"content": " world"}}]}',
+        # Final chunk reports usage from the server (3 tokens, not 2 chunks)
+        b'data: {"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 3}}',
+        b'data: [DONE]',
+    ]
+
+    def fake_post(*args, **kwargs):
+        return FakeStreamResponse(lines)
+
+    monkeypatch.setattr(engine_module.requests, "post", fake_post)
+
+    engine = BenchmarkEngine(
+        endpoint="http://localhost:8080/v1/chat/completions",
+        model="test-model"
+    )
+    result = engine.run_benchmark(label="usage-test", prompt="Say hello")
+
+    # Usage field wins over the number of streamed content chunks
+    assert result.completion_tokens == 3
+    assert result.response_text == "Hello world"
+    assert result.ttft_ms is not None
+    assert result.total_ms is not None
+    assert result.error is None
+
+
+def test_payload_requests_usage_from_server(monkeypatch):
+    """The request payload must ask the server to include usage."""
+    import warmbench.engine as engine_module
+
+    captured = {}
+
+    def fake_post(*args, **kwargs):
+        captured["json"] = kwargs.get("json")
+        captured["stream"] = kwargs.get("stream")
+        return FakeStreamResponse([b'data: [DONE]'])
+
+    monkeypatch.setattr(engine_module.requests, "post", fake_post)
+
+    engine = BenchmarkEngine(
+        endpoint="http://localhost:8080/v1/chat/completions",
+        model="test-model"
+    )
+    engine.run_benchmark(label="payload-check", prompt="test")
+
+    assert captured["stream"] is True
+    assert captured["json"]["stream_options"] == {"include_usage": True}

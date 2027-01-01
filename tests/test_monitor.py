@@ -1,5 +1,6 @@
 """Tests for WarmBench resource monitor."""
 
+import time
 import pytest
 from warmbench.monitor import ResourceMonitor, ResourceSnapshot
 
@@ -122,3 +123,94 @@ def test_clear_samples():
     
     monitor.clear_samples()
     assert len(monitor.get_samples()) == 0
+
+
+def test_ram_unavailable_returns_none(monkeypatch):
+    """RAM detection must degrade gracefully, never fabricate a value like 999 GB."""
+    import warmbench.monitor as monitor_module
+
+    def fake_ram():
+        raise RuntimeError("memory info unavailable")
+
+    monkeypatch.setattr(monitor_module.ResourceMonitor, "_get_ram_windows", fake_ram)
+    # Force the Windows branch
+    monkeypatch.setattr(monitor_module.ctypes, "windll", object(), raising=False)
+
+    monitor = ResourceMonitor()
+    snapshot = monitor.take_snapshot()
+    assert snapshot.ram_available_gb is None
+
+
+def test_has_sufficient_resources_with_unknown_ram():
+    """Unknown RAM availability must be treated conservatively (insufficient)."""
+    monitor = ResourceMonitor()
+    snapshot = ResourceSnapshot(timestamp=1234567890.0, ram_available_gb=None)
+    assert monitor.has_sufficient_resources(snapshot, min_ram_gb=2.0) == False
+
+
+def test_background_monitoring_collects_samples():
+    """Background sampling at an interval must actually populate samples."""
+    monitor = ResourceMonitor()
+    monitor.start_background_monitoring(0.05)
+    assert monitor.is_monitoring()
+
+    time.sleep(0.3)
+    monitor.stop_background_monitoring()
+
+    assert not monitor.is_monitoring()
+    samples = monitor.get_samples()
+    # ~0.3s at 0.05s interval should yield multiple samples
+    assert len(samples) >= 2
+    assert all(isinstance(s, ResourceSnapshot) for s in samples)
+
+
+def test_background_monitoring_rejects_non_positive_interval():
+    """Non-positive intervals must be rejected."""
+    monitor = ResourceMonitor()
+    with pytest.raises(ValueError):
+        monitor.start_background_monitoring(0)
+    with pytest.raises(ValueError):
+        monitor.start_background_monitoring(-1.0)
+
+
+def test_gpu_baseline_and_delta():
+    """GPU attribution: baseline recording and delta detection."""
+    monitor = ResourceMonitor()
+
+    # No GPU available -> baseline is None, delta is None
+    assert monitor.record_gpu_baseline() is None or monitor.gpu_baseline is not None
+
+    # Simulate a baseline and a later snapshot with synthetic GPU data
+    monitor.gpu_baseline = ResourceSnapshot(
+        timestamp=1000.0,
+        ram_available_gb=4.0,
+        gpu_vram_free_mb=8000.0,
+        gpu_utilization_pct=20.0
+    )
+    current = ResourceSnapshot(
+        timestamp=2000.0,
+        ram_available_gb=4.0,
+        gpu_vram_free_mb=6000.0,
+        gpu_utilization_pct=60.0
+    )
+
+    delta = monitor.detect_gpu_delta(current)
+    assert delta is not None
+    assert delta["utilization_delta_pct"] == 40.0
+    assert delta["vram_free_delta_mb"] == 2000.0
+    assert monitor.has_unexpected_gpu_increase(current, threshold_pct=10.0) == True
+    assert monitor.has_unexpected_gpu_increase(current, threshold_pct=50.0) == False
+
+
+def test_gpu_delta_without_baseline_returns_none():
+    """Delta detection without a recorded baseline must return None."""
+    monitor = ResourceMonitor()
+    monitor.gpu_baseline = None
+    snapshot = ResourceSnapshot(
+        timestamp=2000.0,
+        ram_available_gb=4.0,
+        gpu_vram_free_mb=6000.0,
+        gpu_utilization_pct=60.0
+    )
+    assert monitor.detect_gpu_delta(snapshot) is None
+    assert monitor.has_unexpected_gpu_increase(snapshot) == False
