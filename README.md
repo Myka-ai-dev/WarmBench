@@ -1,4 +1,6 @@
-# Benchmark your local LLM while keeping your AI assistant responsive.
+# Benchmark your local LLM while keeping your AI assistant responsive
+
+**Status: Alpha (v0.1.0-alpha)** — This is an early-stage release. The core benchmarking and resource-monitoring functionality is validated, but the API and feature set may evolve. Real-world benchmark validation against production hardware has not yet been performed (see Known Limitations).
 
 WarmBench measures inference performance on shared hardware and aims to avoid disrupting production workloads. A preflight resource check aborts the benchmark immediately when headroom is insufficient; mid-stream cancellation occurs when RAM/VRAM drops below configured thresholds or an external idle-state file reports non-idle (checked per streamed line — cooperative).
 
