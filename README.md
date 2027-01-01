@@ -1,10 +1,10 @@
 # Benchmark your local LLM while keeping your AI assistant responsive.
 
-WarmBench measures inference performance on shared hardware without disrupting production workloads. A preflight resource check aborts the benchmark immediately when headroom is insufficient; mid-stream cancellation occurs when RAM/VRAM drops below configured thresholds or an external idle-state file reports non-idle (checked per streamed line — cooperative).
+WarmBench measures inference performance on shared hardware and aims to avoid disrupting production workloads. A preflight resource check aborts the benchmark immediately when headroom is insufficient; mid-stream cancellation occurs when RAM/VRAM drops below configured thresholds or an external idle-state file reports non-idle (checked per streamed line — cooperative).
 
 ## Why WarmBench exists
 
-When you run a local LLM alongside other AI workloads, benchmarking can interfere with production traffic. WarmBench solves this by:
+When you run a local LLM alongside other AI workloads, benchmarking can interfere with production traffic. WarmBench aims to minimize this interference by:
 
 - **Resource awareness**: Monitoring RAM and GPU memory/utilization before and during benchmarks
 - **Preflight abort**: Benchmarking stops immediately when resources are insufficient at startup
@@ -20,7 +20,8 @@ When you run a local LLM alongside other AI workloads, benchmarking can interfer
 - Optional external workload/idle-state detection
 - Preflight resource checks (abort immediately when insufficient)
 - Mid-stream cancellation on RAM/VRAM threshold violation or external idle loss
-- Exponential retry backoff on request failures
+- Exponential retry backoff on request failures (up to 3 attempts; the retry loop is cancellation-aware — if cancellation is requested during backoff, no further HTTP request is issued)
+- Deterministic HTTP response cleanup: streaming responses are closed on every exit path (successful completion, cancellation, KeyboardInterrupt, request errors, and unexpected mid-stream exceptions)
 - Safe interruption and partial result preservation
 - OpenAI-compatible inference endpoints
 - Time to first token, tokens per second, request latency
@@ -191,7 +192,7 @@ WarmBench distinguishes its own benchmark GPU usage from competing workloads by:
 
 ## Origins
 
-WarmBench was extracted from the development of a privately hosted, always-on personal AI assistant called Myka, where benchmarking inference performance needed to coexist with everyday workloads. The tool emerged from the practical need to measure model performance without disrupting production traffic.
+WarmBench was extracted from the development of a privately hosted, always-on personal AI assistant called Myka, where benchmarking inference performance needed to coexist with everyday workloads. The tool emerged from the practical need to measure model performance while minimizing disruption to production traffic.
 
 ## License
 

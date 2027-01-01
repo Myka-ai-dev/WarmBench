@@ -119,6 +119,8 @@ class BenchmarkEngine:
         default_message = ("Benchmark interrupted: competing workload detected "
                            "(external state no longer idle)")
 
+        # Issue the request; connection-level failures produce an error
+        # result without a response object to clean up.
         try:
             response = requests.post(
                 self.endpoint,
@@ -127,6 +129,22 @@ class BenchmarkEngine:
                 stream=True,
                 timeout=self.timeout
             )
+        except requests.exceptions.RequestException as e:
+            error_result = BenchmarkResult(
+                label=label,
+                prompt=prompt,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                error=str(e)
+            )
+            self.results.append(error_result)
+            return error_result
+
+        # The streaming section is wrapped in try/finally so the response
+        # is closed deterministically on every exit path: successful
+        # completion, cooperative-cancellation break, KeyboardInterrupt,
+        # RequestException mid-stream, and any other uncaught exception.
+        try:
             response.raise_for_status()
 
             first_token_received = False
@@ -183,6 +201,14 @@ class BenchmarkEngine:
                 )
                 self.results.append(user_result)
                 raise
+            finally:
+                # Deterministic cleanup: close the streaming response on all
+                # exit paths (success, cancellation, KeyboardInterrupt,
+                # RequestException, uncaught exceptions) so the connection
+                # is never left hanging.
+                close_fn = getattr(response, 'close', None)
+                if callable(close_fn):
+                    close_fn()
 
             total_time = (time.time() - start_time) * 1000
 
@@ -196,14 +222,9 @@ class BenchmarkEngine:
                 completion_tokens_per_sec = None
 
             if interrupted:
-                # Close the streaming HTTP response before building the
-                # partial result so the connection is not left hanging.
-                close_fn = getattr(response, 'close', None)
-                if callable(close_fn):
-                    close_fn()
-
                 # Preserve the accumulated text and timing even though the
                 # stream was cut short; record the interruption as the error.
+                # (The response has already been closed by the finally block.)
                 reason = getattr(monitor, 'cancellation_reason', None)
                 error_message = reason_messages.get(reason, default_message)
                 result = BenchmarkResult(

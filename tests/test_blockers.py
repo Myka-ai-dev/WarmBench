@@ -18,6 +18,7 @@ import threading
 import time
 
 import pytest
+import requests
 
 from warmbench.engine import BenchmarkEngine
 from warmbench.monitor import ResourceMonitor, ResourceSnapshot
@@ -36,10 +37,12 @@ def _usage_chunk(tokens):
 class FakeResponse:
     """Fake streaming HTTP response with optional close tracking."""
 
-    def __init__(self, lines, chunk_delay=0.15, raise_keyboard_interrupt_after=None):
+    def __init__(self, lines, chunk_delay=0.15, raise_keyboard_interrupt_after=None,
+                 raise_request_exception_after=None):
         self._lines = lines
         self._chunk_delay = chunk_delay
         self._raise_after = raise_keyboard_interrupt_after
+        self._raise_request_after = raise_request_exception_after
         self.closed = False
 
     def raise_for_status(self):
@@ -53,6 +56,8 @@ class FakeResponse:
             time.sleep(self._chunk_delay)
             if self._raise_after is not None and index >= self._raise_after:
                 raise KeyboardInterrupt
+            if self._raise_request_after is not None and index >= self._raise_request_after:
+                raise requests.exceptions.RequestException("simulated mid-stream failure")
             yield line
 
 
@@ -421,3 +426,207 @@ def test_monitor_threshold_enforcement_unit(monkeypatch):
     monitor.clear_cancellation()
     assert not monitor.is_cancelled()
     assert monitor.cancellation_reason is None
+
+
+class RetryCancelMonitor:
+    """Fake monitor that requests cancellation once the first benchmark
+    request has been issued — simulating a competing workload arriving
+    during the retry backoff window.
+    """
+
+    def __init__(self, request_gate, idle_state_file=None, min_ram_gb=2.0,
+                 min_vram_mb=1000.0):
+        self.cancellation_event = threading.Event()
+        self.cancellation_reason = None
+        self._request_gate = request_gate
+        self._stop_event = threading.Event()
+        self._thread = None
+
+    def take_snapshot(self):
+        return ResourceSnapshot(
+            timestamp=time.time(),
+            ram_available_gb=8.0,
+            gpu_vram_free_mb=5000.0,
+            gpu_utilization_pct=10.0,
+        )
+
+    def has_sufficient_resources(self, snapshot, min_ram_gb=None, min_vram_mb=None):
+        return True
+
+    def request_cancel(self, reason=None):
+        self.cancellation_event.set()
+        self.cancellation_reason = reason
+
+    def record_gpu_baseline(self):
+        return None
+
+    def start_background_monitoring(self, interval):
+        self._stop_event.clear()
+
+        def loop():
+            # Wait until the first HTTP request has been issued (the gate
+            # list becomes non-empty in fake_post), then request
+            # cancellation — this lands inside the CLI's retry backoff
+            # window.
+            while not self._request_gate and not self._stop_event.is_set():
+                self._stop_event.wait(0.01)
+            if not self._stop_event.is_set():
+                self.request_cancel(reason='competing_activity')
+            while not self._stop_event.is_set():
+                self._stop_event.wait(interval)
+
+        self._thread = threading.Thread(target=loop, daemon=True)
+        self._thread.start()
+
+    def stop_background_monitoring(self, timeout=5.0):
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=timeout)
+            self._thread = None
+
+    def get_samples(self):
+        return []
+
+    def detect_gpu_delta(self, snapshot=None):
+        return None
+
+    def has_unexpected_gpu_increase(self, snapshot=None, threshold_pct=10.0):
+        return False
+
+
+def test_cancellation_during_retry_backoff_skips_next_request(monkeypatch, capsys):
+    """Improvement 1 regression: cancellation requested during retry backoff
+    must stop the retry loop before a second HTTP request is issued. The
+    first request fails with a RequestException; the fake monitor sets the
+    cancellation flag while the CLI is waiting between attempts."""
+    import warmbench.cli as cli_module
+    import warmbench.engine as engine_module
+
+    request_count = []
+
+    def fake_post(*args, **kwargs):
+        request_count.append(1)
+        raise requests.exceptions.RequestException("simulated connection failure")
+
+    monkeypatch.setattr(engine_module.requests, "post", fake_post)
+
+    def monitor_factory(idle_state_file=None, min_ram_gb=2.0, min_vram_mb=1000.0):
+        return RetryCancelMonitor(request_count, idle_state_file=idle_state_file,
+                                  min_ram_gb=min_ram_gb, min_vram_mb=min_vram_mb)
+
+    monkeypatch.setattr(cli_module, "ResourceMonitor", monitor_factory)
+
+    args = _make_args()
+
+    # The CLI aborts (exit 1) after the failed first attempt; the retry
+    # loop must not issue a second request.
+    with pytest.raises(SystemExit) as exc_info:
+        cli_module.cmd_benchmark(args)
+    assert exc_info.value.code == 1
+
+    captured = capsys.readouterr()
+    assert "stopping retries without issuing further requests" in captured.out
+    # Exactly one HTTP request was initiated — the retry after backoff
+    # was cancelled before it could fire.
+    assert len(request_count) == 1
+
+
+def test_response_closed_on_success_path(monkeypatch):
+    """Improvement 2 regression: a successful stream completion must close
+    the HTTP response deterministically."""
+    import warmbench.engine as engine_module
+
+    lines = [
+        _content_chunk("Hello"),
+        _content_chunk(" world"),
+        _usage_chunk(4),
+        b'data: [DONE]',
+    ]
+
+    created = []
+
+    def fake_post(*args, **kwargs):
+        response = FakeResponse(lines, chunk_delay=0.0)
+        created.append(response)
+        return response
+
+    monkeypatch.setattr(engine_module.requests, "post", fake_post)
+
+    engine = BenchmarkEngine(
+        endpoint="http://localhost:8080/v1/chat/completions",
+        model="test-model",
+    )
+    result = engine.run_benchmark(label="success-close", prompt="Say something")
+
+    assert result.error is None
+    assert created and created[0].closed
+
+
+def test_response_closed_on_keyboard_interrupt_path(monkeypatch):
+    """Improvement 2 regression: KeyboardInterrupt mid-stream must close
+    the HTTP response (via the try/finally) even though the exception
+    re-raises to the caller."""
+    import warmbench.engine as engine_module
+
+    lines = [
+        _content_chunk("Hello"),
+        _content_chunk(" world"),
+        _content_chunk(" partial"),
+        _usage_chunk(3),
+        b'data: [DONE]',
+    ]
+
+    created = []
+
+    def fake_post(*args, **kwargs):
+        response = FakeResponse(
+            lines, chunk_delay=0.05, raise_keyboard_interrupt_after=2
+        )
+        created.append(response)
+        return response
+
+    monkeypatch.setattr(engine_module.requests, "post", fake_post)
+
+    engine = BenchmarkEngine(
+        endpoint="http://localhost:8080/v1/chat/completions",
+        model="test-model",
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        engine.run_benchmark(label="ki-close", prompt="Say something")
+
+    assert created and created[0].closed
+
+
+def test_response_closed_on_request_exception_path(monkeypatch):
+    """Improvement 2 regression: a RequestException raised mid-stream must
+    close the HTTP response and produce an error result."""
+    import warmbench.engine as engine_module
+
+    lines = [
+        _content_chunk("Hello"),
+        _content_chunk(" world"),
+        _usage_chunk(3),
+        b'data: [DONE]',
+    ]
+
+    created = []
+
+    def fake_post(*args, **kwargs):
+        response = FakeResponse(
+            lines, chunk_delay=0.0, raise_request_exception_after=1
+        )
+        created.append(response)
+        return response
+
+    monkeypatch.setattr(engine_module.requests, "post", fake_post)
+
+    engine = BenchmarkEngine(
+        endpoint="http://localhost:8080/v1/chat/completions",
+        model="test-model",
+    )
+    result = engine.run_benchmark(label="reqexc-close", prompt="Say something")
+
+    assert result.error is not None
+    assert "simulated mid-stream failure" in result.error
+    assert created and created[0].closed

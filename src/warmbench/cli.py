@@ -113,6 +113,7 @@ def cmd_benchmark(args):
     print("=== RUNNING BENCHMARK ===")
     result = None
     interrupted = False
+    cancel_event = monitor.cancellation_event
 
     try:
         # Run the benchmark with automatic backoff and retries on failure.
@@ -121,13 +122,25 @@ def cmd_benchmark(args):
         # configured thresholds mid-run. Cancellation is cooperative: the
         # flag is checked per streamed line, so it only fires when the next
         # stream event arrives.
+        #
+        # The retry loop is also cancellation-aware: the flag is checked
+        # before each request is issued and while waiting between attempts,
+        # so a cancellation requested during backoff stops the retries
+        # immediately without sending another HTTP request.
         for attempt in range(1, MAX_RETRIES + 1):
+            # Check cancellation before issuing the request: if the flag was
+            # set during the previous backoff, do not retry at all.
+            if cancel_event is not None and cancel_event.is_set():
+                print("⚠ Cancellation requested during retry backoff — "
+                      "stopping retries without issuing further requests.")
+                break
+
             result = engine.run_benchmark(
                 label="warmbench-test",
                 prompt="Write one sentence about efficient computing.",
                 max_tokens=args.max_tokens,
                 temperature=args.temperature,
-                cancel_event=monitor.cancellation_event,
+                cancel_event=cancel_event,
                 monitor=monitor
             )
 
@@ -145,7 +158,16 @@ def cmd_benchmark(args):
                 delay = BACKOFF_BASE_SECONDS ** attempt
                 print(f"❌ Attempt {attempt} failed: {result.error}")
                 print(f"  Retrying in {delay:.1f}s (automatic backoff)...")
-                time.sleep(delay)
+                # Wait on the cancellation event instead of sleeping blindly,
+                # so a cancellation arriving during backoff is observed
+                # promptly and the retry loop breaks immediately.
+                if cancel_event is not None:
+                    if cancel_event.wait(delay):
+                        print("⚠ Cancellation requested during retry backoff — "
+                              "stopping retries without issuing further requests.")
+                        break
+                else:
+                    time.sleep(delay)
             else:
                 print(f"❌ Benchmark failed after {MAX_RETRIES} attempts: {result.error}")
     except KeyboardInterrupt:
