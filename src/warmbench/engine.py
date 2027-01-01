@@ -1,6 +1,7 @@
 """Benchmark engine for WarmBench."""
 
 import json
+import threading
 import time
 import requests
 from typing import Optional, List
@@ -52,7 +53,8 @@ class BenchmarkEngine:
         prompt: str,
         max_tokens: int = 120,
         temperature: float = 0.0,
-        dry_run: bool = False
+        dry_run: bool = False,
+        cancel_event: Optional[threading.Event] = None
     ) -> BenchmarkResult:
         """Run a single benchmark request.
 
@@ -62,6 +64,8 @@ class BenchmarkEngine:
             max_tokens: Maximum tokens to generate
             temperature: Sampling temperature
             dry_run: If True, don't actually run the request
+            cancel_event: Optional threading.Event; when set, the stream
+                loop is interrupted and partial results are preserved
 
         Returns:
             BenchmarkResult with timing and token information
@@ -93,6 +97,7 @@ class BenchmarkEngine:
         ttft = None
         response_text = ""
         completion_tokens = None
+        interrupted = False
 
         try:
             response = requests.post(
@@ -107,6 +112,12 @@ class BenchmarkEngine:
             first_token_received = False
 
             for line in response.iter_lines():
+                # Check the cancellation flag on every streamed line so a
+                # competing workload detected mid-stream interrupts the run.
+                if cancel_event is not None and cancel_event.is_set():
+                    interrupted = True
+                    break
+
                 if line:
                     line_str = line.decode('utf-8')
                     if line_str.startswith('data: '):
@@ -146,17 +157,34 @@ class BenchmarkEngine:
             else:
                 completion_tokens_per_sec = None
 
-            result = BenchmarkResult(
-                label=label,
-                prompt=prompt,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                ttft_ms=ttft,
-                total_ms=total_time,
-                completion_tokens=completion_tokens,
-                completion_tokens_per_sec=completion_tokens_per_sec,
-                response_text=response_text
-            )
+            if interrupted:
+                # Preserve the accumulated text and timing even though the
+                # stream was cut short; record the interruption as the error.
+                result = BenchmarkResult(
+                    label=label,
+                    prompt=prompt,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    ttft_ms=ttft,
+                    total_ms=total_time,
+                    completion_tokens=completion_tokens,
+                    completion_tokens_per_sec=completion_tokens_per_sec,
+                    response_text=response_text,
+                    error="Benchmark interrupted: competing workload detected "
+                          "(external state no longer idle)"
+                )
+            else:
+                result = BenchmarkResult(
+                    label=label,
+                    prompt=prompt,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    ttft_ms=ttft,
+                    total_ms=total_time,
+                    completion_tokens=completion_tokens,
+                    completion_tokens_per_sec=completion_tokens_per_sec,
+                    response_text=response_text
+                )
 
             self.results.append(result)
             return result

@@ -111,16 +111,26 @@ def cmd_benchmark(args):
     interrupted = False
 
     try:
-        # Run the benchmark with automatic backoff and retries on failure
+        # Run the benchmark with automatic backoff and retries on failure.
+        # The monitor's cancellation event interrupts the stream if a
+        # competing workload is detected mid-run.
         for attempt in range(1, MAX_RETRIES + 1):
             result = engine.run_benchmark(
                 label="warmbench-test",
                 prompt="Write one sentence about efficient computing.",
                 max_tokens=args.max_tokens,
-                temperature=args.temperature
+                temperature=args.temperature,
+                cancel_event=monitor.cancellation_event
             )
 
             if result.error is None:
+                break
+
+            if "interrupted" in (result.error or "").lower():
+                # Competing workload detected — do not retry; preserve the
+                # partial result and stop.
+                print(f"⚠ {result.error}")
+                print("  Partial results preserved. Benchmark stopped without retry.")
                 break
 
             if attempt < MAX_RETRIES:
@@ -164,8 +174,16 @@ def cmd_benchmark(args):
             export_results(engine, args.output)
         sys.exit(1)
 
-    print(f"Time to first token: {result.ttft_ms:.0f} ms")
-    print(f"Total time: {result.total_ms:.0f} ms")
+    # Guard against None timing values: an empty completed stream produces
+    # no TTFT, and formatting None with :.0f would raise TypeError.
+    if result.ttft_ms is not None:
+        print(f"Time to first token: {result.ttft_ms:.0f} ms")
+    else:
+        print("Time to first token: not measured (no tokens received)")
+    if result.total_ms is not None:
+        print(f"Total time: {result.total_ms:.0f} ms")
+    else:
+        print("Total time: not measured")
     if result.completion_tokens is not None:
         print(f"Completion tokens: {result.completion_tokens}")
     else:

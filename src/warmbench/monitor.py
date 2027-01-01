@@ -37,6 +37,28 @@ class ResourceMonitor:
         self.gpu_baseline: Optional[ResourceSnapshot] = None
         self._monitor_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
+        # Thread-safe cancellation flag: set when a competing workload is
+        # detected (external state no longer idle) or when a caller needs
+        # to abort an in-flight benchmark. threading.Event is internally
+        # synchronized, so set()/is_set() are safe across threads.
+        self._cancellation_event = threading.Event()
+
+    @property
+    def cancellation_event(self) -> threading.Event:
+        """The cancellation event checked by the benchmark engine."""
+        return self._cancellation_event
+
+    def request_cancel(self):
+        """Flag cancellation in a thread-safe manner."""
+        self._cancellation_event.set()
+
+    def clear_cancellation(self):
+        """Reset the cancellation flag (thread-safe)."""
+        self._cancellation_event.clear()
+
+    def is_cancelled(self) -> bool:
+        """True if cancellation has been requested."""
+        return self._cancellation_event.is_set()
 
     def take_snapshot(self) -> ResourceSnapshot:
         """Take a snapshot of current resource usage.
@@ -235,6 +257,7 @@ class ResourceMonitor:
             return  # already running
 
         self._stop_event.clear()
+        self._cancellation_event.clear()
         self._monitor_thread = threading.Thread(
             target=self._monitor_loop,
             args=(interval,),
@@ -244,9 +267,17 @@ class ResourceMonitor:
         self._monitor_thread.start()
 
     def _monitor_loop(self, interval: float):
-        """Continuously take snapshots until stopped."""
+        """Continuously take snapshots until stopped.
+
+        If the external idle state becomes non-idle while monitoring, a
+        competing workload has been detected and cancellation is flagged so
+        the running benchmark can be interrupted.
+        """
         while not self._stop_event.is_set():
-            self.add_sample(self.take_snapshot())
+            snapshot = self.take_snapshot()
+            self.add_sample(snapshot)
+            if snapshot.external_idle is False:
+                self.request_cancel()
             self._stop_event.wait(interval)
 
     def stop_background_monitoring(self, timeout: float = 5.0):
