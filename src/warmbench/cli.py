@@ -68,7 +68,11 @@ def cmd_benchmark(args):
         return
 
     # Initialize monitor and engine
-    monitor = ResourceMonitor(idle_state_file=args.idle_state_file)
+    monitor = ResourceMonitor(
+        idle_state_file=args.idle_state_file,
+        min_ram_gb=args.min_ram_gb,
+        min_vram_mb=args.min_vram_mb
+    )
     engine = BenchmarkEngine(
         endpoint=args.endpoint,
         model=args.model,
@@ -113,14 +117,18 @@ def cmd_benchmark(args):
     try:
         # Run the benchmark with automatic backoff and retries on failure.
         # The monitor's cancellation event interrupts the stream if a
-        # competing workload is detected mid-run.
+        # competing workload is detected or RAM/VRAM drops below the
+        # configured thresholds mid-run. Cancellation is cooperative: the
+        # flag is checked per streamed line, so it only fires when the next
+        # stream event arrives.
         for attempt in range(1, MAX_RETRIES + 1):
             result = engine.run_benchmark(
                 label="warmbench-test",
                 prompt="Write one sentence about efficient computing.",
                 max_tokens=args.max_tokens,
                 temperature=args.temperature,
-                cancel_event=monitor.cancellation_event
+                cancel_event=monitor.cancellation_event,
+                monitor=monitor
             )
 
             if result.error is None:

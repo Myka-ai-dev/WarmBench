@@ -203,9 +203,10 @@ def test_cli_empty_stream_no_typeerror(monkeypatch, capsys):
     class FakeMonitor:
         """Hermetic monitor: preflight passes, no real system sampling."""
 
-        def __init__(self, idle_state_file=None):
+        def __init__(self, idle_state_file=None, min_ram_gb=2.0, min_vram_mb=1000.0):
             self.idle_state_file = idle_state_file
             self.cancellation_event = threading.Event()
+            self.cancellation_reason = None
 
         def take_snapshot(self):
             return ResourceSnapshot(

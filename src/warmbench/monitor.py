@@ -26,35 +26,66 @@ class ResourceMonitor:
     at a configurable interval.
     """
 
-    def __init__(self, idle_state_file: Optional[str] = None):
+    def __init__(
+        self,
+        idle_state_file: Optional[str] = None,
+        min_ram_gb: float = 2.0,
+        min_vram_mb: float = 1000.0
+    ):
         """Initialize resource monitor.
 
         Args:
             idle_state_file: Optional path to JSON file with idle state information
+            min_ram_gb: Minimum available RAM (GB); mid-stream cancellation
+                is requested when available RAM drops below this threshold.
+            min_vram_mb: Minimum free GPU VRAM (MB); mid-stream cancellation
+                is requested when free VRAM drops below this threshold.
         """
         self.idle_state_file = idle_state_file
+        self.min_ram_gb = min_ram_gb
+        self.min_vram_mb = min_vram_mb
         self.samples = []
         self.gpu_baseline: Optional[ResourceSnapshot] = None
         self._monitor_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         # Thread-safe cancellation flag: set when a competing workload is
-        # detected (external state no longer idle) or when a caller needs
-        # to abort an in-flight benchmark. threading.Event is internally
+        # detected (external state no longer idle), when RAM/VRAM drops
+        # below the configured thresholds, or when a caller needs to abort
+        # an in-flight benchmark. threading.Event is internally
         # synchronized, so set()/is_set() are safe across threads.
         self._cancellation_event = threading.Event()
+        # Reason for the current cancellation: 'insufficient_ram',
+        # 'insufficient_vram', 'competing_activity', or 'user_cancel'.
+        self._cancellation_reason: Optional[str] = None
 
     @property
     def cancellation_event(self) -> threading.Event:
         """The cancellation event checked by the benchmark engine."""
         return self._cancellation_event
 
-    def request_cancel(self):
-        """Flag cancellation in a thread-safe manner."""
+    @property
+    def cancellation_reason(self) -> Optional[str]:
+        """Reason for the current cancellation, or None if not cancelled.
+
+        One of: 'insufficient_ram', 'insufficient_vram',
+        'competing_activity', 'user_cancel'.
+        """
+        return self._cancellation_reason
+
+    def request_cancel(self, reason: Optional[str] = None):
+        """Flag cancellation in a thread-safe manner.
+
+        Args:
+            reason: Optional cancellation reason ('insufficient_ram',
+                'insufficient_vram', 'competing_activity', 'user_cancel').
+        """
         self._cancellation_event.set()
+        self._cancellation_reason = reason
 
     def clear_cancellation(self):
         """Reset the cancellation flag (thread-safe)."""
         self._cancellation_event.clear()
+        self._cancellation_reason = None
 
     def is_cancelled(self) -> bool:
         """True if cancellation has been requested."""
@@ -257,7 +288,7 @@ class ResourceMonitor:
             return  # already running
 
         self._stop_event.clear()
-        self._cancellation_event.clear()
+        self.clear_cancellation()
         self._monitor_thread = threading.Thread(
             target=self._monitor_loop,
             args=(interval,),
@@ -269,15 +300,21 @@ class ResourceMonitor:
     def _monitor_loop(self, interval: float):
         """Continuously take snapshots until stopped.
 
-        If the external idle state becomes non-idle while monitoring, a
-        competing workload has been detected and cancellation is flagged so
-        the running benchmark can be interrupted.
+        Cancellation is requested (cooperatively — the engine checks the
+        flag per streamed line) when:
+        - available RAM drops below `min_ram_gb`,
+        - free GPU VRAM drops below `min_vram_mb`,
+        - the external idle state becomes non-idle (competing workload).
         """
         while not self._stop_event.is_set():
             snapshot = self.take_snapshot()
             self.add_sample(snapshot)
-            if snapshot.external_idle is False:
-                self.request_cancel()
+            if snapshot.ram_available_gb is not None and snapshot.ram_available_gb < self.min_ram_gb:
+                self.request_cancel(reason='insufficient_ram')
+            elif snapshot.gpu_vram_free_mb is not None and snapshot.gpu_vram_free_mb < self.min_vram_mb:
+                self.request_cancel(reason='insufficient_vram')
+            elif snapshot.external_idle is False:
+                self.request_cancel(reason='competing_activity')
             self._stop_event.wait(interval)
 
     def stop_background_monitoring(self, timeout: float = 5.0):

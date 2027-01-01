@@ -1,14 +1,15 @@
 # Benchmark your local LLM while keeping your AI assistant responsive.
 
-WarmBench measures inference performance on shared hardware without disrupting production workloads. It monitors system resources, detects competing work, and automatically pauses when headroom drops.
+WarmBench measures inference performance on shared hardware without disrupting production workloads. A preflight resource check aborts the benchmark immediately when headroom is insufficient; mid-stream cancellation occurs when RAM/VRAM drops below configured thresholds or an external idle-state file reports non-idle (checked per streamed line — cooperative).
 
 ## Why WarmBench exists
 
 When you run a local LLM alongside other AI workloads, benchmarking can interfere with production traffic. WarmBench solves this by:
 
 - **Resource awareness**: Monitoring RAM and GPU memory/utilization before and during benchmarks
-- **Automatic backoff**: Pausing when competing workloads appear or headroom drops below thresholds
-- **Safe interruption**: Preserving partial results when benchmarks must stop
+- **Preflight abort**: Benchmarking stops immediately when resources are insufficient at startup
+- **Mid-stream cancellation**: Cancellation is requested when RAM/VRAM drops below configured thresholds or the external idle-state file reports non-idle; the engine checks the flag per streamed line (cooperative — interruption depends on the next stream event arriving)
+- **Safe interruption**: Preserving partial results when benchmarks must stop; user interruption (Ctrl+C) exits with code 130
 - **OpenAI-compatible**: Works with any endpoint that speaks the OpenAI chat completions API
 
 ## Features
@@ -17,8 +18,9 @@ When you run a local LLM alongside other AI workloads, benchmarking can interfer
 - NVIDIA GPU memory and utilization monitoring
 - Configurable resource thresholds
 - Optional external workload/idle-state detection
-- Preflight resource checks
-- Automatic backoff when competing workloads appear
+- Preflight resource checks (abort immediately when insufficient)
+- Mid-stream cancellation on RAM/VRAM threshold violation or external idle loss
+- Exponential retry backoff on request failures
 - Safe interruption and partial result preservation
 - OpenAI-compatible inference endpoints
 - Time to first token, tokens per second, request latency
@@ -121,11 +123,13 @@ WarmBench runs a background monitor thread that:
 
 1. **Checks system RAM** using platform-specific APIs (Windows: `GlobalMemoryStatusEx`, Linux: `/proc/meminfo`)
 2. **Queries GPU status** via `nvidia-smi` for memory free and utilization percentage
-3. **Detects competing workloads** by monitoring utilization spikes or external idle-state files
-4. **Pauses execution** when resources drop below thresholds or competing work is detected
+3. **Detects competing workloads** by monitoring external idle-state files
+4. **Requests cancellation** when available RAM drops below `--min-ram-gb`, free GPU VRAM drops below `--min-vram-mb`, or the external idle-state file reports non-idle
 5. **Preserves partial results** when interruption occurs
 
 The monitor samples every N seconds (configurable via `--monitor-interval`) and maintains a time-series of resource usage.
+
+**Cooperative cancellation semantics**: the cancellation flag is checked per streamed line in the benchmark engine. Interruption therefore depends on the next stream event arriving — if the server stops emitting events or the stream completes before the check, cancellation has no effect on the run. User interruption via Ctrl+C is caught by the CLI, which exports preserved partial results and exits with code 130.
 
 ### Workload attribution
 
@@ -135,7 +139,7 @@ WarmBench distinguishes its own benchmark GPU usage from competing workloads by:
 - **Delta detection**: Identifying utilization increases beyond the benchmark's expected contribution
 - **External signals**: Optionally checking idle-state files (e.g., gateway status JSON) to detect active competing work
 
-**Limitations**: Without explicit workload attribution, WarmBench cannot perfectly distinguish sources. It uses conservative thresholds and aborts when utilization rises unexpectedly.
+**Limitations**: Without explicit workload attribution, WarmBench cannot perfectly distinguish sources. It uses conservative thresholds and warns post-run when the GPU utilization delta exceeds the configured threshold. WarmBench does not attribute GPU workload automatically based solely on utilization changes.
 
 ## Platform support
 
@@ -162,7 +166,7 @@ WarmBench distinguishes its own benchmark GPU usage from competing workloads by:
 ## Known limitations
 
 - **GPU monitoring requires NVIDIA drivers**: WarmBench cannot monitor GPU resources without `nvidia-smi` installed
-- **Workload attribution is heuristic**: Without explicit signals, WarmBench uses conservative thresholds and may abort unnecessarily
+- **Workload attribution is heuristic**: Without explicit signals, WarmBench cannot attribute GPU workload automatically from utilization changes alone; it warns post-run when the delta exceeds a conservative threshold
 - **External idle-state detection is optional**: You must configure an idle-state file if your infrastructure provides one
 - **Single endpoint only**: WarmBench benchmarks one endpoint at a time (no parallel endpoint comparison)
 - **No model loading control**: WarmBench does not load/unload models; it assumes the endpoint is already serving

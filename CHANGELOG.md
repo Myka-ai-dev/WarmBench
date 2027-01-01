@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Configurable resource thresholds
 - External idle-state detection support
 - Preflight resource checks
-- Automated backoff when resources are insufficient
+- Exponential retry backoff on request failures; immediate abort when preflight resources are insufficient; mid-stream cancellation on RAM/VRAM threshold violation or external idle loss
 - Platform support for Windows and Linux
 - Comprehensive test suite
 - Example configurations and results
